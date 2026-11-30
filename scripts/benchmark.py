@@ -73,7 +73,7 @@ def main():
         truth = os.path.join(tdir, "private", "truth.vcf.gz")
         # truth_gz = explicit_truth(truth, os.path.join(tdir, "truth_tmp.vcf.gz"))
         conf = os.path.join(tdir, "private", "confident.bed")
-        rel = rt.prepare_task(tdir, f"bench_{tname}", log=log, truth=truth, confident=conf)
+        rel = rt.prepare_task(tdir, f"bench_{tname}", log=log)  # calling mode, as the validator runs it
 
         lab = Labeler.from_paths(cfg.paths, chroms=Intervals.read_bed(conf).chroms())
         trow = {"task": tname, "make_examples_s": round(t_prep, 1), "models": {}}

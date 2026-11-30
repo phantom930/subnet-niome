@@ -397,6 +397,8 @@ def fetch_to_file(url: str, dst: str, max_bytes: int = MAX_ENVELOPE_BYTES, allow
                 with open(dst, "wb") as out:
                     while True:
                         left()
+                        if r.isclosed():   # body complete: the response already closed the socket
+                            break
                         sock.settimeout(min(left(), per_recv))
                         b = r.read1(1 << 16)
                         if not b:
