@@ -119,6 +119,8 @@ def main():
     out = a.out or os.path.join(a.workdir, f"report_{comp.name}.json")
     with open(out, "w") as fh:
         json.dump(report, fh, indent=1, default=float)
+    # per-window counts, for paired comparisons between bundles (not only against base)
+    np.savez(os.path.splitext(out)[0] + "_counts.npz", **{n: np.concatenate(counts[n]) for n in names})
     for n, r in report["summary"].items():
         print(f"\n{n}: composite {r['composite']:.4f}  " + "  ".join(
             f"{k} {v:.3f}" for k, v in r["components"].items() if isinstance(v, (int, float))))
