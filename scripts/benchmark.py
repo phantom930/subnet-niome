@@ -116,6 +116,8 @@ def main():
     out = a.out or os.path.join(a.workdir, "report_dv.json")
     with open(out, "w") as fh:
         json.dump(report, fh, indent=1, default=float)
+    # per-window counts, for paired comparisons between bundles (not only against base)
+    np.savez(os.path.splitext(out)[0] + "_counts.npz", **{n: np.concatenate(counts[n]) for n in names})
     for name, r in report["summary"].items():
         c = r["components"]
         print(f"\n{name}: composite {r['composite']:.4f}  macro_f1 {c['macro_f1']:.3f}  rare_f1 {c['rare_f1']:.3f}  "
