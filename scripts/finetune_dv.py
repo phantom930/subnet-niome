@@ -5,6 +5,10 @@
     python3 scripts/finetune_dv.py train             # dvtools finetune -> work/dv_ref/model.npz
     python3 scripts/finetune_dv.py pack              # -> work/dv_ref/model.dvw (validated)
 
+GPU training (miner-side only; examples and every scoring step stay on the pinned CPU image):
+    python3 scripts/finetune_dv.py train --gpu --dv-root /opt/dv-root-gpu --examples-from /opt/dv-root ...
+with /opt/dv-root-gpu prepared by scripts/deepvariant/gpu_rootfs_prep.sh.
+
 Training tasks come from `niome-task --component sv --seed train-<i>` (any seed: they are not evaluation seeds).
 This reference miner trains on the ``sv`` component's anchored candidates only.
 Examples come from the same candidates validators use (protocol v4: genome/discover.py SV discovery
@@ -15,6 +19,7 @@ import argparse
 import glob
 import json
 import os
+import shutil
 import sys
 
 import pysam
@@ -72,6 +77,36 @@ def task_rel(t):
     return f"tasks/{os.path.basename(TRAIN)}_v{PROTOCOL_VERSION}_{os.path.basename(t)}"
 
 
+# preload shim built by scripts/deepvariant/gpu_rootfs_prep.sh: lets libcuda start in a chroot whose /proc
+# is a static snapshot (unprivileged containers cannot mount procfs)
+GPU_SHIM = "/usr/local/lib/libnoprocname.so"
+
+
+def _link_or_copy(src, dst):
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def sync_examples(src_root, rt, dirs):
+    """Hard-link prepared example dirs from another DV root's exchange (e.g. the CPU rootfs that ran the
+    examples phase) into ``rt``'s exchange. A copy whose done.json differs from the source is replaced."""
+    n = 0
+    for t in dirs:
+        rel = task_rel(t)
+        src, dst = os.path.join(src_root, "svs", rel), rt.host(rel)
+        s_done, d_done = os.path.join(src, "done.json"), os.path.join(dst, "done.json")
+        if not os.path.exists(s_done):
+            continue
+        if os.path.exists(d_done) and open(s_done, "rb").read() == open(d_done, "rb").read():
+            continue
+        shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(src, dst, copy_function=_link_or_copy)
+        n += 1
+    print(f"[train] synced {n} example dirs from {src_root}", flush=True)
+
+
 def main():
     global OUT, TRAIN
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -92,9 +127,23 @@ def main():
     ap.add_argument("--val-n", type=int, default=2, help="tasks held out when --val-tasks is not given (0 = none)")
     ap.add_argument("--out", default=OUT, help="output dir for base.npz, model.npz, model.dvw and logs")
     ap.add_argument("--train-dir", default=TRAIN, help="directory holding the niome-task training tasks")
+    ap.add_argument("--gpu", action="store_true",
+                    help="train: run finetune on the GPU; --dv-root must be a DeepVariant -gpu rootfs prepared by "
+                         "scripts/deepvariant/gpu_rootfs_prep.sh (examples and scoring stay on the CPU image)")
+    ap.add_argument("--examples-from", default=None,
+                    help="train: DV root whose exchange holds the prepared examples (e.g. /opt/dv-root when "
+                         "--dv-root is the GPU rootfs); they are hard-linked into --dv-root's exchange first")
     a = ap.parse_args()
     OUT, TRAIN = os.path.abspath(a.out), os.path.abspath(a.train_dir)
     rt = DVRuntime(backend=a.backend, root=a.dv_root)
+    if a.gpu:
+        if a.phase != "train":
+            ap.error("--gpu applies to the train phase only")
+        if not os.path.isdir(os.path.join(a.dv_root, "usr", "local", "cuda")):
+            ap.error(f"--gpu needs a DeepVariant -gpu rootfs as --dv-root ({a.dv_root} has no CUDA)")
+        rt.train_env = {"CUDA_VISIBLE_DEVICES": "0", "TF_FORCE_GPU_ALLOW_GROWTH": "true"}
+        if os.path.exists(os.path.join(a.dv_root, GPU_SHIM.lstrip("/"))):
+            rt.train_env["LD_PRELOAD"] = GPU_SHIM
     os.makedirs(OUT, exist_ok=True)
     log = os.path.join(OUT, f"{a.phase}.log")
     cfg = Config.load(None)
@@ -108,6 +157,8 @@ def main():
             rel = rt.prepare_task(t, name, log=log, truth=truth, confident=os.path.join(t, "private", "confident.bed"))
             print(f"[examples] {name}: {rt.n_examples(rel)} bytes of SV-sized examples", flush=True)
     elif a.phase == "train":
+        if a.examples_from:
+            sync_examples(a.examples_from, rt, tasks(a.tasks) + (tasks(a.val_tasks) if a.val_tasks else []))
         rels = ready(rt, tasks(a.tasks))
         if a.val_tasks:
             val = ready(rt, tasks(a.val_tasks))

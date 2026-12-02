@@ -17,6 +17,7 @@ Every command, script, helper, external binary and environment variable in the r
 | [`scripts/build_resources.py`](#scriptsbuild_resourcespy) | script | resources and reference cache |
 | [`scripts/deepvariant/pull_image.py`](#scriptsdeepvariantpull_imagepy) | script | DeepVariant 1.10.0 rootfs without Docker |
 | [`scripts/deepvariant/run_bench.sh`](#scriptsdeepvariantrun_benchsh) | script | stock `run_deepvariant` on tasks |
+| [`scripts/deepvariant/gpu_rootfs_prep.sh`](#scriptsdeepvariantgpu_rootfs_prepsh) | script | DeepVariant `-gpu` rootfs for GPU fine-tuning (miner-only) |
 | [`dvtools.py`](#niomedvtoolsdvtoolspy) | in-image helper | weights export/import, example filter, fine-tune |
 | [`DVRuntime`](#dvruntime-niomedvruntimepy) | library | how everything calls DeepVariant |
 | [minimap2 2.28](#minimap2-228-required) | external binary | read alignment for tasks |
@@ -191,6 +192,8 @@ Reference miner ([training.md](training.md)). Phases run in order:
 | `--train-dir` | directory of `niome-task` training tasks (default `work/train`) |
 | `--val-tasks` | glob of prepared `work/train` tasks held out for validation loss/accuracy (never trained on) |
 | `--val-n` | tasks held out (last by name) when `--val-tasks` is not given; default 2, `0` = none. Tasks with `bench-*` seeds are always refused |
+| `--gpu` | `train` only: run `finetune` on the GPU. `--dv-root` must be a DeepVariant `-gpu` rootfs prepared by `gpu_rootfs_prep.sh`; sets `CUDA_VISIBLE_DEVICES=0`, `TF_FORCE_GPU_ALLOW_GROWTH=true` and the `/proc` shim. `examples`, `pack` and every scoring step stay on the CPU image |
+| `--examples-from` | `train`: DV root whose exchange holds the prepared examples (e.g. `/opt/dv-root` when `--dv-root` is the GPU rootfs); they are hard-linked into `--dv-root`'s exchange first, replacing stale copies |
 
 ### `scripts/benchmark.py`
 
@@ -267,6 +270,25 @@ Runs stock `run_deepvariant` (WGS) on task BAMs inside the rootfs; writes
 `resources/cache/GRCh38.fa.gz`). Works where mount/unshare are not permitted and stays under a 1 GB
 cgroup. Score the output with `niome-score --task TASK_DIR --calls TASK_DIR/deepvariant.vcf.gz`.
 
+### `scripts/deepvariant/gpu_rootfs_prep.sh`
+
+```bash
+python3 scripts/deepvariant/pull_image.py /opt/dv-root-gpu 1.10.0-gpu      # ~9.8 GB download, ~17 GB on disk
+sudo bash scripts/deepvariant/gpu_rootfs_prep.sh /opt/dv-root-gpu
+python3 scripts/finetune_dv.py train --gpu --dv-root /opt/dv-root-gpu --examples-from /opt/dv-root ...
+```
+
+Miner-side and training only. Prepares the `-gpu` rootfs for chroot use without mounts:
+- the `/dev`, `/proc` and `/sys` prep from `run_bench.sh`
+- the GPU device nodes and a `/proc/driver/nvidia` snapshot
+- the host driver's userspace libraries (exact running version) in `/usr/local/nvidia/lib64`
+- `noprocname.c`, built inside the image as `/usr/local/lib/libnoprocname.so`
+
+Without the shim, `libcuda` fails `cuInit` with `CUDA_ERROR_OPERATING_SYSTEM`, because a static `/proc` has no
+`/proc/self/task/<tid>/comm` for naming its threads. The script ends by checking that TensorFlow sees the GPU.
+Re-run it after a host driver update or a re-pull. `make_examples`, `call_variants` and benchmarks must keep
+using the pinned CPU image, so your numbers match the validators'.
+
 ---
 
 ## DeepVariant layer
@@ -300,7 +322,9 @@ All files move through the exchange dir, seen as `/svs` inside the image; the re
 `/svs/ref/GRCh38.fa.gz`. Per task: `make_examples` once -> SV-size filter once -> per model
 `npz2ckpt` -> `call_variants` -> `postprocess_variants`. Pinned values (image digest, batch size,
 `min_len`, threads, timeout) are in `DVSpec` ([validation.md](validation.md)). Threads are pinned via
-`TF_NUM_INTRAOP_THREADS`/`OMP_NUM_THREADS`, `PYTHONHASHSEED=0`, no GPU.
+`TF_NUM_INTRAOP_THREADS`/`OMP_NUM_THREADS`, `PYTHONHASHSEED=0`, no GPU. The one exception is
+`DVRuntime.train_env`: extra environment applied to `finetune` only (miner GPU training via
+`finetune_dv.py --gpu`). Scoring steps never use it.
 
 ---
 
