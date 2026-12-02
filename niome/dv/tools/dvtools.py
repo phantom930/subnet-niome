@@ -192,7 +192,8 @@ def finetune(examples, init_npz, out_npz, steps="200", lr="1e-4", batch="8", min
     start = names.index(train_from) + 1 if train_from in names else 0
     for i, layer in enumerate(m.layers):
         layer.trainable = i >= start and not isinstance(layer, tf.keras.layers.BatchNormalization)
-    print(json.dumps({"train_from": train_from, "trainable_params": int(sum(int(tf.size(w)) for w in m.trainable_weights))}), flush=True)
+    print(json.dumps({"train_from": train_from, "trainable_params": int(sum(int(tf.size(w)) for w in m.trainable_weights)),
+                      "gpus": len(tf.config.list_physical_devices("GPU"))}), flush=True)
     opt = tf.keras.optimizers.SGD(learning_rate=float(lr), momentum=0.9)
     loss_fn = tf.keras.losses.CategoricalCrossentropy()
 

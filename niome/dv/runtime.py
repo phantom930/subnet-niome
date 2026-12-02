@@ -48,6 +48,8 @@ class DVRuntime:
     postprocess: str = "argmax"          # argmax (v4): dvtools cvo2vcf, the model's genotype as-is | dv:
                                          # postprocess_variants (forces ./. on AD=0 sites, resolves overlaps)
     ref_host: str = ""                   # host reference FASTA (set by stage_reference)
+    train_env: Optional[dict] = None     # extra env for finetune only (miner GPU training, e.g. a -gpu rootfs);
+                                         # every scoring step keeps CUDA_VISIBLE_DEVICES="" and the CPU path
 
     def __post_init__(self):
         if not self.exchange:
@@ -63,15 +65,18 @@ class DVRuntime:
     def ctr(rel: str) -> str:
         return CTR + "/" + rel
 
-    def _env(self) -> dict:
+    def _env(self, extra: Optional[dict] = None) -> dict:
         n = str(self.threads)
-        return {"HOME": "/tmp", "TMPDIR": "/tmp", "PATH": "/usr/local/bin:/usr/bin:/bin:/opt/deepvariant/bin",
-                "TF_USE_LEGACY_KERAS": "1", "TF_ENABLE_ONEDNN_OPTS": "0", "TF_CPP_MIN_LOG_LEVEL": "2",
-                "TF_NUM_INTRAOP_THREADS": n, "TF_NUM_INTEROP_THREADS": "1", "OMP_NUM_THREADS": n,
-                "PYTHONHASHSEED": "0", "CUDA_VISIBLE_DEVICES": ""}
+        env = {"HOME": "/tmp", "TMPDIR": "/tmp", "PATH": "/usr/local/bin:/usr/bin:/bin:/opt/deepvariant/bin",
+               "TF_USE_LEGACY_KERAS": "1", "TF_ENABLE_ONEDNN_OPTS": "0", "TF_CPP_MIN_LOG_LEVEL": "2",
+               "TF_NUM_INTRAOP_THREADS": n, "TF_NUM_INTEROP_THREADS": "1", "OMP_NUM_THREADS": n,
+               "PYTHONHASHSEED": "0", "CUDA_VISIBLE_DEVICES": ""}
+        env.update(extra or {})
+        return env
 
-    def run(self, argv: list[str], log: Optional[str] = None, timeout: Optional[int] = None) -> None:
-        env = self._env()
+    def run(self, argv: list[str], log: Optional[str] = None, timeout: Optional[int] = None,
+            env: Optional[dict] = None) -> None:
+        env = self._env(env)
         if self.backend == "chroot":
             if not os.path.isdir(os.path.join(self.root, "opt", "deepvariant")):
                 raise DVError(f"no DeepVariant rootfs at {self.root}")
@@ -96,11 +101,12 @@ class DVRuntime:
         if r.returncode != 0:
             raise DVError(f"{os.path.basename(argv[0])} exited {r.returncode}" + (f" (log {log})" if log else ""))
 
-    def dvtools(self, *args: str, log: Optional[str] = None, timeout: Optional[int] = None) -> None:
+    def dvtools(self, *args: str, log: Optional[str] = None, timeout: Optional[int] = None,
+                env: Optional[dict] = None) -> None:
         dst = self.host("dvtools.py")
         if not os.path.exists(dst) or open(dst, "rb").read() != open(TOOLS, "rb").read():
             shutil.copyfile(TOOLS, dst)
-        self.run(["python3", self.ctr("dvtools.py"), *args], log=log, timeout=timeout)
+        self.run(["python3", self.ctr("dvtools.py"), *args], log=log, timeout=timeout, env=env)
 
     def stage_reference(self, fasta: str) -> None:
         self.ref_host = fasta
@@ -268,7 +274,8 @@ class DVRuntime:
         try:
             self.dvtools("finetune", ex, self.ctr(init_rel), self.ctr(out_rel), str(steps), str(lr), str(batch),
                          str(self.min_len), str(seed), train_from, val, str(save_every), log=log,
-                         timeout=max(self.timeout_s, 7 * 24 * 3600))   # training is not a scoring step
+                         timeout=max(self.timeout_s, 7 * 24 * 3600),   # training is not a scoring step
+                         env=self.train_env)
             shutil.move(self.host(out_rel), out_npz)
             stem = out_rel[:-4]
             for f in sorted(os.listdir(self.exchange)):
