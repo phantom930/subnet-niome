@@ -51,7 +51,9 @@ HELD_OUT_PREFIXES = ("bench",)  # seeds scripts/benchmark.py evaluates on: never
 
 
 def tasks(pattern):
-    out = sorted(d for d in glob.glob(os.path.join(TRAIN, pattern)) if os.path.isdir(d))
+    """Task dirs matching ``pattern``: one glob, or several separated by commas (their union)."""
+    out = sorted({d for pat in pattern.split(",") if pat for d in glob.glob(os.path.join(TRAIN, pat))
+                  if os.path.isdir(d)})
     for d in out:
         outer = os.path.join(d, "task.json")
         if os.path.exists(outer) and json.load(open(outer)).get("component", "sv") != "sv":
@@ -110,8 +112,8 @@ def sync_examples(src_root, rt, dirs):
 def main():
     global OUT, TRAIN
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("phase", choices=["examples", "train", "pack"])
-    ap.add_argument("--tasks", default="t*")
+    ap.add_argument("phase", choices=["examples", "train", "pack", "recal"])
+    ap.add_argument("--tasks", default="t*", help="task dirs in --train-dir: a glob, or comma-separated globs")
     ap.add_argument("--dv-root", default=os.environ.get("NIOME_DV_ROOT", "/opt/dv-root"))
     ap.add_argument("--backend", default="chroot")
     ap.add_argument("--steps", type=int, default=300)
@@ -119,6 +121,47 @@ def main():
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--train-from", default="mixed9")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--lr-schedule", choices=["const", "cosine"], default="const",
+                    help="train: constant rate, or cosine decay from --lr to 0 over the steps after --warmup")
+    ap.add_argument("--warmup", type=int, default=0, help="train: steps of linear ramp from 0 to --lr")
+    ap.add_argument("--init", default=None,
+                    help="train: npz to start from (default: the stock base in --out); e.g. a previous "
+                         "model.npz to keep training it")
+    ap.add_argument("--class-weights", default="",
+                    help="train: per-label loss weights 'w0,w1,w2' for 0/0, 0/1, 1/1 (e.g. 1,1,2 doubles hom-alt); "
+                         "default unweighted")
+    ap.add_argument("--bn", choices=["frozen", "train", "beta"], default="frozen",
+                    help="train: BatchNorm layers fixed (default), trained (gamma/beta + moving statistics), or "
+                         "beta (offsets trained, base inference statistics kept)")
+    ap.add_argument("--optimizer", choices=["sgd", "adam"], default="sgd", help="train: SGD+momentum (default) or Adam")
+    ap.add_argument("--max-rel", type=float, default=0.0,
+                    help="train: project each tensor to ||w-base|| <= MAX_REL*||base|| during training (stock base in "
+                         "--out as the anchor); keeps the bundle under the validator's 1.0 per-tensor cap (e.g. 0.95)")
+    ap.add_argument("--recal-batches", type=int, default=1000,
+                    help="train with --bn train / recal: forward batches that recompute BatchNorm statistics for "
+                         "the final weights (recal reads --model in --out, writes <model>.recal.npz)")
+    ap.add_argument("--hard-bp", type=int, default=0,
+                    help="train: hard pairs = a 0/0 candidate within this many bp of a same-kind variant candidate "
+                         "(v4 near-miss decoys shifted 1-2 bp cause nearly all decoy false positives); 0 = off")
+    ap.add_argument("--hard-frac", type=float, default=0.0,
+                    help="train: fraction of each batch drawn from the hard pairs (needs --hard-bp); 0 = uniform")
+    ap.add_argument("--dropout", type=float, default=None,
+                    help="train: rate of the model's dropout before the classification head, applied in every "
+                         "training step (DeepVariant trains with 0.2); default: only with --bn train, at 0.2")
+    ap.add_argument("--ema", type=float, default=0.0,
+                    help="train: save an exponential moving average of the weights, decay per step (e.g. 0.9999 "
+                         "~ the last 10k steps); 0 = off")
+    ap.add_argument("--label-smoothing", type=float, default=0.0,
+                    help="train: label smoothing of the training loss (DeepVariant uses 0.01); 0 = off")
+    ap.add_argument("--weight-decay", type=float, default=0.0,
+                    help="train: L2 penalty WD*sum(w^2) over the trained kernels (DeepVariant's model: 4e-5); 0 = off")
+    ap.add_argument("--in-ram", action="store_true",
+                    help="train: hold the examples in memory instead of a disk memmap (~0.15 MB each; the "
+                         "memmap needs up to twice that on disk while it grows)")
+    ap.add_argument("--packed", action="store_true",
+                    help="train: hold the examples zlib-compressed in memory (~4 KB each instead of ~0.15 MB; each "
+                         "batch is decompressed as it is drawn), for more examples than --in-ram fits (~2 million "
+                         "per 340 GB); implies --in-ram")
     ap.add_argument("--model", default="model.npz", help="pack: weights file in --out to pack (e.g. model.step300.npz)")
     ap.add_argument("--save-every", type=int, default=0,
                     help="also save model.step<N>.npz every N steps (learning curves; pack them with --model)")
@@ -134,6 +177,10 @@ def main():
                     help="train: DV root whose exchange holds the prepared examples (e.g. /opt/dv-root when "
                          "--dv-root is the GPU rootfs); they are hard-linked into --dv-root's exchange first")
     a = ap.parse_args()
+    if a.hard_frac and a.hard_bp <= 0:
+        ap.error("--hard-frac needs --hard-bp > 0")
+    if not 0.0 <= a.hard_frac < 1.0:
+        ap.error("--hard-frac must be in [0, 1)")
     OUT, TRAIN = os.path.abspath(a.out), os.path.abspath(a.train_dir)
     rt = DVRuntime(backend=a.backend, root=a.dv_root)
     if a.gpu:
@@ -173,17 +220,50 @@ def main():
         base = os.path.join(OUT, "base.npz")
         if not os.path.exists(base):
             rt.export_base(base, log=log)
-        rt.finetune(rels, base, os.path.join(OUT, "model.npz"), steps=a.steps, lr=a.lr, batch=a.batch,
-                    seed=a.seed, train_from=a.train_from, val_rels=val, log=log, save_every=a.save_every)
+        init = os.path.abspath(a.init) if a.init else base
+        if a.init:
+            B.load_npz_weights(init)   # fail early on a missing / malformed file
+            print(f"[train] starting from {init}", flush=True)
+        rt.finetune(rels, init, os.path.join(OUT, "model.npz"), steps=a.steps, lr=a.lr, batch=a.batch,
+                    seed=a.seed, train_from=a.train_from, val_rels=val, log=log, save_every=a.save_every,
+                    lr_schedule=a.lr_schedule, warmup=a.warmup, in_ram=a.in_ram, class_weights=a.class_weights,
+                    bn=a.bn, optimizer=a.optimizer, max_rel=a.max_rel, anchor_npz=base if a.max_rel > 0 else None,
+                    recal_batches=a.recal_batches, hard_bp=a.hard_bp, hard_frac=a.hard_frac, packed=a.packed,
+                    dropout=a.dropout, ema=a.ema, label_smoothing=a.label_smoothing, weight_decay=a.weight_decay)
         with open(log) as fh:  # echo the metric lines (the log also holds the Keras model summary)
             for line in fh.read().splitlines()[-15:]:
                 if line.startswith("{"):
                     print("   ", line)
         print(f"[train] done -> {OUT}/model.npz", flush=True)
+    elif a.phase == "recal":  # recompute BatchNorm moving statistics of --model (e.g. a --bn train checkpoint)
+        if a.examples_from:
+            sync_examples(a.examples_from, rt, tasks(a.tasks) + (tasks(a.val_tasks) if a.val_tasks else []))
+        rels = ready(rt, tasks(a.tasks))
+        val = ready(rt, tasks(a.val_tasks)) if a.val_tasks else []
+        rels = [r for r in rels if r not in val]
+        if not rels:
+            raise SystemExit(f"no prepared tasks match {a.tasks!r} (run the examples phase first)")
+        base = os.path.join(OUT, "base.npz")
+        src = os.path.join(OUT, a.model)
+        dst = os.path.join(OUT, a.model[:-4] + ".recal.npz")
+        print(f"[recal] {src} on {len(rels)} tasks, {a.recal_batches} batches of {a.batch} -> {dst}", flush=True)
+        rt.bnrecal(rels, src, dst, batches=a.recal_batches, batch=a.batch, seed=a.seed, val_rels=val,
+                   max_rel=a.max_rel, anchor_npz=base if a.max_rel > 0 else None, log=log)
+        with open(log) as fh:
+            for line in fh.read().splitlines()[-6:]:
+                if line.startswith("{"):
+                    print("   ", line)
+        print(f"[recal] done -> {dst}", flush=True)
     else:
         base = B.base_weights(os.path.join(OUT, "base.npz"))
         w = B.load_npz_weights(os.path.join(OUT, a.model))
-        data = B.pack(w, name="niome-reference-ft", notes=f"{a.train_from}+ fine-tune, steps={a.steps} lr={a.lr}")
+        data = B.pack(w, name="niome-reference-ft", notes=f"{a.train_from}+ fine-tune, steps={a.steps} lr={a.lr} schedule={a.lr_schedule}"
+                                                         f" warmup={a.warmup}" + (f" init={os.path.basename(a.init)}" if a.init else "")
+                                                         + (f" class_weights={a.class_weights}" if a.class_weights else "")
+                                                         + (f" bn={a.bn}" if a.bn != "frozen" else "")
+                                                         + (f" optimizer={a.optimizer}" if a.optimizer != "sgd" else "")
+                                                         + (f" max_rel={a.max_rel}" if a.max_rel else "")
+                                                         + (f" hard={a.hard_bp}bp/{a.hard_frac}" if a.hard_frac else ""))
         m = B.load(data, base=base)
         dvw = a.model[:-4] + ".dvw"
         with open(os.path.join(OUT, dvw), "wb") as fh:

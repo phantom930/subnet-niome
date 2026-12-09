@@ -13,6 +13,7 @@ Every command, script, helper, external binary and environment variable in the r
 | [`niome.components.rd.prepare`](#niomecomponentsrdprepare) | module | build the `rd` reference bundle and print its pins |
 | [`scripts/finetune_dv.py`](#scriptsfinetune_dvpy) | script | reference miner fine-tune |
 | [`scripts/benchmark.py`](#scriptsbenchmarkpy) | script | held-out benchmark vs stock DeepVariant |
+| [`scripts/repro_epoch.py`](#scriptsrepro_epochpy) | script | reproduce a validator epoch's scores from its published task seed |
 | [`scripts/run_local_epoch.py`](#scriptsrun_local_epochpy) | script | full two-epoch local competition |
 | [`scripts/build_resources.py`](#scriptsbuild_resourcespy) | script | resources and reference cache |
 | [`scripts/deepvariant/pull_image.py`](#scriptsdeepvariantpull_imagepy) | script | DeepVariant 1.10.0 rootfs without Docker |
@@ -177,10 +178,11 @@ Reference miner ([training.md](training.md)). Phases run in order:
 | `examples` | SV discovery + labeled training-mode `make_examples` on `work/train/t*` (built with `niome-task --seed train-<i>`; tasks from an older protocol are refused, so regenerate them) |
 | `train` | `dvtools finetune` -> `work/dv_ref/model.npz` |
 | `pack` | -> `work/dv_ref/model.dvw`, validated |
+| `recal` | `dvtools bnrecal` on `--model` in `--out`: recompute its BatchNorm moving statistics on `--tasks` (no weight updates), project to `--max-rel` if set -> `<model>.recal.npz` |
 
 | flag | meaning |
 |---|---|
-| `--tasks` | glob of training task dirs under `work/train/` (default `t*`) |
+| `--tasks` | glob of training task dirs under `work/train/` (default `t*`), or several comma-separated globs (their union, e.g. `t?,t??,t???`) |
 | `--dv-root` | rootfs (default `$NIOME_DV_ROOT` or `/agent/dv-root`) |
 | `--backend` | `chroot` or `docker` |
 | `--steps`, `--lr`, `--batch` | SGD steps, learning rate, batch size |
@@ -194,6 +196,24 @@ Reference miner ([training.md](training.md)). Phases run in order:
 | `--val-n` | tasks held out (last by name) when `--val-tasks` is not given; default 2, `0` = none. Tasks with `bench-*` seeds are always refused |
 | `--gpu` | `train` only: run `finetune` on the GPU. `--dv-root` must be a DeepVariant `-gpu` rootfs prepared by `gpu_rootfs_prep.sh`; sets `CUDA_VISIBLE_DEVICES=0`, `TF_FORCE_GPU_ALLOW_GROWTH=true` and the `/proc` shim. `examples`, `pack` and every scoring step stay on the CPU image |
 | `--examples-from` | `train`: DV root whose exchange holds the prepared examples (e.g. `/opt/dv-root` when `--dv-root` is the GPU rootfs); they are hard-linked into `--dv-root`'s exchange first, replacing stale copies |
+| `--lr-schedule` | `train`: `const` (default) or `cosine` (decay from `--lr` to 0 over the steps after `--warmup`) |
+| `--warmup` | `train`: steps of linear ramp from 0 to `--lr` (default 0) |
+| `--init` | `train`: npz to start from (default: the stock `base.npz` in `--out`), e.g. a previous `model.npz` |
+| `--in-ram` | `train`: hold the examples in memory instead of a disk memmap (~0.15 MB each; the memmap needs up to twice that on disk while it grows) |
+| `--packed` | `train`: hold the examples zlib-compressed in memory (~4 KB each, ~40x less than `--in-ram`; each batch is decompressed as it is drawn), for more examples than `--in-ram` fits (~2 million per 340 GB); implies `--in-ram` |
+| `--dropout` | `train`: rate of the model's dropout before the classification head, applied in every training step (DeepVariant trains with 0.2). Default: the old behaviour, 0.2 only with `--bn train` (the model runs in training mode only then; frozen BatchNorm layers stay in inference mode either way). Not with `--bn beta` |
+| `--ema` | `train`: save an exponential moving average of the weights instead of the last ones, decay per step (e.g. `0.9999` ≈ the last 10k steps); checkpoints too. The final log line shows the raw weights' validation result as well; with `--bn train` the BatchNorm statistics are recomputed for the averaged weights. Default `0` (off) |
+| `--label-smoothing` | `train`: label smoothing of the training loss (DeepVariant uses 0.01); reported losses stay unsmoothed. Default `0` |
+| `--weight-decay` | `train`: L2 penalty `WD * sum(w^2)` over the trained conv and classification kernels, the form of DeepVariant's own regularizers (its model uses 4e-5). Default `0` |
+| `--class-weights` | `train`: per-label loss weights `w0,w1,w2` for 0/0, 0/1, 1/1 (e.g. `1,1,2` doubles hom-alt); reported losses stay unweighted. Default unweighted |
+| `--hard-bp` | `train`: mark hard pairs, a 0/0 candidate within this many bp of a variant candidate of the same kind (DEL, INS/DUP, INV) in the same task, both sides marked. Protocol v4 near-miss decoys shifted 1–2 bp from a real SV cause nearly all decoy false positives. Training and validation logs then add `hard`: `ref_called` (hard 0/0 examples called as variants) and `var_acc` (hard variant examples genotyped right). Default `0` (off) |
+| `--hard-frac` | `train`: fraction of each batch drawn from the hard pairs, the rest uniformly from all examples; needs `--hard-bp`. Default `0` (uniform sampling, as before) |
+| `--bn` | `train`: `frozen` (default; BatchNorm fixed, inference statistics), `train` (BatchNorm layers in the trained range learn gamma/beta and update their moving statistics, which are recomputed for the final weights before saving; see `--recal-batches`), or `beta` (offsets learn, layers stay in inference mode, so the moving statistics stay the base's) |
+| `--optimizer` | `train`: `sgd` (momentum 0.9, default) or `adam` |
+| `--max-rel` | `train`: project every tensor to `‖w − base‖ ≤ MAX_REL·‖base‖` every 10 steps and before each save (anchor: the stock `base.npz` in `--out`), keeping the bundle under the validator's 1.0 per-tensor cap; e.g. `0.95`. Default `0` (off) |
+| `--recal-batches` | `train --bn train` and `recal`: training-mode forward batches that recompute the BatchNorm statistics (default 1000; `0` skips it in `train`) |
+
+The `train` flags are recorded in the packed bundle's notes when the same flags are passed to `pack`.
 
 ### `scripts/benchmark.py`
 
@@ -218,6 +238,39 @@ python3 scripts/benchmark.py model.dvw --component rd --tasks 2 --patients 8
 | `--dv-root`, `--backend` | DeepVariant runtime |
 | `--base-npz` | stock weights (exported if missing) |
 | `--out` | report JSON |
+
+`benchmark.py` runs DeepVariant with `DVRuntime`'s default 16 threads; validators use `DVSpec.threads`
+(1). Use `repro_epoch.py` when scores must equal a validator's exactly.
+
+### `scripts/repro_epoch.py`
+
+Reproduces a validator epoch's scoring with the validator's own code: the published task seed
+(`/api/leaderboard?epoch=N` → `task.seed`), `tasks.source.get_task` (default `Config`, 24 windows),
+models opened as `validator.intake` does, `validator.evaluate.score_entries` with a `DVRuntime` configured
+as `validator.neuron`, and composite/components rounded as the leaderboard. Each result is compared
+field by field with the published row of the same model hash.
+
+```bash
+python3 scripts/repro_epoch.py --epoch 1 --model uid94=work/dv_v4_gpu_b/model.dvw \
+  --model uid181:<model hash>=king.npz --vs uid181
+```
+
+The published `task.digest` cannot be reproduced: `reads.bam`'s `@PG` header lines hold the builder's
+absolute paths and a random temp-dir name. The script prints it (expect a mismatch) and a header-free
+content digest; exact agreement with the published scores is the check.
+
+| flag | meaning |
+|---|---|
+| `--epoch` | epoch to reproduce (required) |
+| `--model` | `LABEL=PATH` or `LABEL:MODEL_HASH=PATH`; `.dvw` or a published king `.npz`; repeat. `MODEL_HASH` (the committed hash) matches a leaderboard row; default for a `.dvw` is its file sha256 |
+| `--vs` | label of a reference entry (e.g. the king): the validator's paired-window bootstrap of every other model against it, with the epoch's own RNG (`rng(seed, "bootstrap")`) and margin rule |
+| `--workdir` | task, private npz, kept VCFs, `report.json` and `counts.npz` go under `<workdir>/epoch_<N>/` (default `work/repro`) |
+| `--dv-root` | rootfs (default `$NIOME_DV_ROOT` or `/opt/dv-root`) |
+| `--base-npz` | stock weights for bundle validation (default `work/dv_v4/base.npz`) |
+| `--api` | leaderboard API base (default `https://niome-leaderboard.genomes.io/api`) |
+| `--seed`, `--digest`, `--no-api` | offline: give the task seed (and digest) instead of reading the API |
+| `--strict-digest` | stop if the task digest differs from the published one |
+| `--skip-resource-check` | skip the pinned-resource sha256 check |
 
 ### `scripts/run_local_epoch.py`
 
@@ -303,7 +356,8 @@ Runs **inside** the pinned image (its Python + TensorFlow); no niome imports. No
 | `export-base` | `OUT.npz` | stock WGS saved model (`/opt/models/wgs`) -> npz keyed by keras weight name |
 | `npz2ckpt` | `NPZ CKPT_DIR` | rebuild DeepVariant's own InceptionV3 and assign the tensors; writes a checkpoint `call_variants` loads (weights never become code) |
 | `filter` | `IN.tfrecord.gz OUT.tfrecord.gz MIN_LEN` | keep only SV-sized candidate sites |
-| `finetune` | `EXAMPLES INIT_NPZ OUT_NPZ steps lr batch min_len seed train_from` | SGD+momentum on training examples (comma-separated list), layers before `train_from` frozen, BatchNorm stats fixed; always writes all tensors |
+| `finetune` | `EXAMPLES INIT_NPZ OUT_NPZ steps lr batch min_len seed train_from [val_examples save_every lr_schedule warmup in_ram(0 memmap / 1 RAM / z zlib in RAM) class_weights bn optimizer max_rel anchor_npz recal_batches hard_bp hard_frac dropout ema label_smoothing weight_decay]` | SGD+momentum (or Adam) on training examples (comma-separated list, or `@FILE` naming a file of comma- or newline-separated paths; `DVRuntime` always passes `@FILE`, since thousands of tasks inline exceed the kernel's 128 KiB argv-string limit), layers before `train_from` frozen, BatchNorm fixed unless `bn=train` (offsets and statistics, statistics recomputed at the end) or `bn=beta` (offsets only), optional per-label loss weights, hard-pair oversampling (`hard_bp`, `hard_frac`) per-tensor projection to `max_rel` of the anchor's norm, and DeepVariant-style regularisation (dropout before the head, weight moving average, label smoothing, L2 on the trained kernels; all off by default); always writes all tensors |
+| `bnrecal` | `EXAMPLES IN_NPZ OUT_NPZ [batches batch min_len seed val_examples max_rel anchor_npz]` (EXAMPLES as for `finetune`) | recompute BatchNorm moving statistics of `IN_NPZ` by training-mode forward passes (no weight updates), optional projection; prints validation accuracy before and after |
 
 DeepVariant's Python sources (`deepvariant.keras_modeling`, `third_party.nucleus` protos) exist in the image
 only inside `/opt/deepvariant/bin/*.zip`. On first use `dvtools.py` unpacks `call_variants.zip` to

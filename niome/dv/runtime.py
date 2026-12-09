@@ -381,20 +381,38 @@ class DVRuntime:
 
     def finetune(self, example_rels: list[str], init_npz: str, out_npz: str, steps=200, lr=1e-4, batch=8,
                  seed=0, train_from="mixed9", val_rels: Optional[list[str]] = None,
-                 log: Optional[str] = None, save_every: int = 0) -> str:
+                 log: Optional[str] = None, save_every: int = 0, lr_schedule: str = "const",
+                 warmup: int = 0, in_ram: bool = False, class_weights: str = "", bn: str = "frozen",
+                 optimizer: str = "sgd", max_rel: float = 0.0, anchor_npz: Optional[str] = None,
+                 recal_batches: int = 1000, hard_bp: int = 0, hard_frac: float = 0.0, packed: bool = False,
+                 dropout: Optional[float] = None, ema: float = 0.0, label_smoothing: float = 0.0,
+                 weight_decay: float = 0.0) -> str:
         """``val_rels``: held-out labeled tasks, scored during training but never trained on.
-        ``save_every`` > 0 also writes ``<out_npz stem>.step<N>.npz`` every N steps (learning curves)."""
+        ``save_every`` > 0 also writes ``<out_npz stem>.step<N>.npz`` every N steps (learning curves).
+        ``lr_schedule`` / ``warmup`` / ``in_ram`` / ``class_weights`` / ``bn`` / ``optimizer`` / ``max_rel`` /
+        ``anchor_npz`` (host path, e.g. the stock base) / ``hard_bp`` / ``hard_frac``: see dvtools.finetune.
+        ``packed`` holds the examples zlib-compressed in memory (dvtools in_ram "z"; overrides ``in_ram``).
+        ``dropout`` (None = the model's default behaviour) / ``ema`` / ``label_smoothing`` / ``weight_decay``:
+        DeepVariant-style regularisation, see dvtools.finetune."""
         overlap = set(example_rels) & set(val_rels or ())
         if overlap:
             raise ValueError(f"validation tasks overlap training tasks: {sorted(overlap)}")
         tag = uuid.uuid4().hex[:12]                 # unique: several runs may share one DV root
-        init_rel, out_rel = f"ft_init_{tag}.npz", f"ft_out_{tag}.npz"
+        init_rel, out_rel, anchor_rel = f"ft_init_{tag}.npz", f"ft_out_{tag}.npz", f"ft_anchor_{tag}.npz"
+        list_rel = f"ft_list_{tag}.txt"   # thousands of tasks inline exceed the 128 KiB argv-string limit
         shutil.copyfile(init_npz, self.host(init_rel))
-        ex = ",".join(self.ctr(f"{r}/sv.tfrecord.gz") for r in example_rels)
+        if anchor_npz:
+            shutil.copyfile(anchor_npz, self.host(anchor_rel))
+        with open(self.host(list_rel), "w") as f:
+            f.write("\n".join(self.ctr(f"{r}/sv.tfrecord.gz") for r in example_rels) + "\n")
         val = ",".join(self.ctr(f"{r}/sv.tfrecord.gz") for r in (val_rels or ()))
         try:
-            self.dvtools("finetune", ex, self.ctr(init_rel), self.ctr(out_rel), str(steps), str(lr), str(batch),
-                         str(self.min_len), str(seed), train_from, val, str(save_every), log=log,
+            self.dvtools("finetune", "@" + self.ctr(list_rel), self.ctr(init_rel), self.ctr(out_rel), str(steps), str(lr), str(batch),
+                         str(self.min_len), str(seed), train_from, val, str(save_every), lr_schedule,
+                         str(warmup), "z" if packed else ("1" if in_ram else "0"), class_weights, bn, optimizer, str(max_rel),
+                         self.ctr(anchor_rel) if anchor_npz else "", str(recal_batches), str(hard_bp),
+                         str(hard_frac), "" if dropout is None else str(dropout), str(ema), str(label_smoothing),
+                         str(weight_decay), log=log,
                          timeout=max(self.timeout_s, 7 * 24 * 3600),   # training is not a scoring step
                          env=self.train_env)
             shutil.move(self.host(out_rel), out_npz)
@@ -403,13 +421,40 @@ class DVRuntime:
                 if f.startswith(stem + ".step") and f.endswith(".npz"):
                     shutil.move(self.host(f), out_npz[:-4] + f[len(stem):])
         finally:
-            for rel in (init_rel, out_rel):
+            for rel in (init_rel, out_rel, anchor_rel, list_rel):
                 if os.path.exists(self.host(rel)):
                     os.remove(self.host(rel))
             for f in os.listdir(self.exchange):         # checkpoints left by a failed run
                 if f.startswith(out_rel[:-4] + ".step"):
                     os.remove(self.host(f))
         return out_npz
+
+
+def _bnrecal_impl(rt, example_rels, in_npz, out_npz, batches, batch, seed, val_rels, max_rel, anchor_npz, log):
+    tag = uuid.uuid4().hex[:12]
+    in_rel, out_rel, anchor_rel = f"rc_in_{tag}.npz", f"rc_out_{tag}.npz", f"rc_anchor_{tag}.npz"
+    list_rel = f"rc_list_{tag}.txt"   # see finetune: long lists go by file, not argv
+    shutil.copyfile(in_npz, rt.host(in_rel))
+    if anchor_npz:
+        shutil.copyfile(anchor_npz, rt.host(anchor_rel))
+    with open(rt.host(list_rel), "w") as f:
+        f.write("\n".join(rt.ctr(f"{r}/sv.tfrecord.gz") for r in example_rels) + "\n")
+    val = ",".join(rt.ctr(f"{r}/sv.tfrecord.gz") for r in (val_rels or ()))
+    try:
+        rt.dvtools("bnrecal", "@" + rt.ctr(list_rel), rt.ctr(in_rel), rt.ctr(out_rel), str(batches), str(batch), str(rt.min_len),
+                   str(seed), val, str(max_rel), rt.ctr(anchor_rel) if anchor_npz else "", log=log,
+                   timeout=max(rt.timeout_s, 24 * 3600), env=rt.train_env)
+        shutil.move(rt.host(out_rel), out_npz)
+    finally:
+        for rel in (in_rel, out_rel, anchor_rel, list_rel):
+            if os.path.exists(rt.host(rel)):
+                os.remove(rt.host(rel))
+    return out_npz
+
+
+DVRuntime.bnrecal = lambda self, example_rels, in_npz, out_npz, batches=1000, batch=64, seed=0, val_rels=None, \
+    max_rel=0.0, anchor_npz=None, log=None: _bnrecal_impl(self, example_rels, in_npz, out_npz, batches, batch, seed,
+                                                         val_rels, max_rel, anchor_npz, log)
 
 
 def _has_records(path: str) -> bool:
