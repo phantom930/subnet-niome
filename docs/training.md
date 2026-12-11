@@ -24,7 +24,7 @@ fixed training list) and label examples from each task's
 
 - `train-<i>` seeds never collide with `bench-<i>` or block-hash validator seeds.
 - Training examples come from the candidates validators use (`sv`, since protocol v4: the task's
-  `private/candidates.vcf.gz`, every planted SV plus hard decoys; `genome/discover.py`).
+  `private/candidates.vcf.gz`, every planted SV plus hard decoys; `components/sv/genome/decoys.py`).
   `discover.label_candidates` gives each candidate the genotype of the truth SV the scorer would
   match it to (one candidate per SV); every other candidate is labeled 0/0. That labeled VCF is
   `make_examples --mode training --variant_caller vcf_candidate_importer`'s truth inside

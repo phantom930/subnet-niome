@@ -26,11 +26,12 @@ DIR/
                                samples [{id SAMPLE, bam, regions, candidates}], n_truth, n_windows, fingerprint
   files.json                   every file of the task (deterministic tar, task digest)
   public/                      what DeepVariant (and a miner) sees
-    reads.bam, reads.bam.bai   30x 2x150 paired-end, coordinate-sorted, full GRCh38 header
+    reads.bam, reads.bam.bai   10x 2x150 paired-end, coordinate-sorted, full GRCh38 header
     regions.bed                the evaluation windows (whole windows, including pads)
     task.json                  protocol, task_id = sha256("task:" + seed)[:16], read length, coverage
   private/                     validator only
     truth.vcf.gz(.tbi)         every planted SV, exact by construction
+    candidates.vcf.gz          the candidates make_examples is run on: every planted SV plus hard decoys (§1.5)
     confident.bed              scored regions = windows minus window_pad/2 on each side
     strata.json                per-truth labels (type, size, GT, origin, rare, difficult)
     windows.json, seed.txt
@@ -56,7 +57,7 @@ an existing window or if more than `max_n_frac` (1%) of its bases are N.
 
 ### 1.2 SV planting (`sv/genome/planter.py`)
 
-Each window gets 5–8 SVs (`svs_per_window`), all at least `min_sv_gap` (1.5 kb) apart and inside
+Each window gets 6–10 SVs (`svs_per_window`), all at least `min_sv_gap` (800 bp) apart and inside
 `[window_pad, window_len - window_pad)`. No SV may be within 200 bp of an N.
 
 1. **ClinVar-derived:** every ClinVar record that starts in the plantable region is planted with
@@ -67,16 +68,16 @@ Each window gets 5–8 SVs (`svs_per_window`), all at least `min_sv_gap` (1.5 kb
 
 | type | weight | haplotype edit | truth VCF |
 |---|---|---|---|
-| DEL | 0.40 | remove `ref[p:p+L]` | REF = anchor + deleted bases, ALT = anchor, SVLEN = −L |
+| DEL | 0.35 | remove `ref[p:p+L]` | REF = anchor + deleted bases, ALT = anchor, SVLEN = −L |
 | INS | 0.30 | insert random sequence (GC 0.41); 30% of insertions are *dispersed* copies of window sequence, half of them reverse-complemented | ALT = anchor + inserted sequence |
 | DUP | 0.15 | tandem copy of `ref[p:p+L]` | written as an insertion with SVTYPE=DUP; scored as INS |
 | INV | 0.10 | reverse-complement `ref[p:p+L]`, L ≥ `inv_size_min` 300 | symbolic `<INV>`, END = p+L |
-| TRX | 0.05 | tandem-repeat expansion: the motif to the left of p (k ∈ {2,3,4,5,6,12,24,36,48}) repeated, L ≤ 3 kb | INS with `ORIGIN=trx` |
+| TRX | 0.10 | tandem-repeat expansion: the motif to the left of p (k ∈ {2,3,4,5,6,12,24,36,48}) repeated, L ≤ 3 kb | INS with `ORIGIN=trx` |
 
 Sizes are log-uniform in [`size_min` 50, `size_max` 20,000] and skewed towards small events by
-`size_log_skew` = 1.6 (`u ** 1.6`). After 1,000 failed placement tries the size is capped at 2 kb.
+`size_log_skew` = 1.3 (`u ** 1.3`). After 1,000 failed placement tries the size is capped at 2 kb.
 
-Genotypes: a share `het_frac` = 0.6 are heterozygous (0/1, on a random haplotype); the rest are 1/1.
+Genotypes: a share `het_frac` = 0.75 are heterozygous (0/1, on a random haplotype); the rest are 1/1.
 
 Background variation is applied to both haplotypes. SNVs occur at rate `snv_rate` 1e-3 (60% shared
 between haplotypes, 40% private) and 1–10 bp indels at `indel_rate` 1e-4. Background variants are
@@ -84,16 +85,16 @@ kept away from SV footprints so that the truth anchors stay exact.
 
 ### 1.3 Reads (`sv/genome/simulate.py`)
 
-For each haplotype, fragments are sampled uniformly at depth `coverage/2` (15x per haplotype, 30x total).
-Fragment lengths follow N(`insert_mean` 400, `insert_sd` 50), clipped to [read_len+1, H−1]. Reads
+For each haplotype, fragments are sampled uniformly at depth `coverage/2` (5x per haplotype, 10x total).
+Fragment lengths follow N(`insert_mean` 400, `insert_sd` 80), clipped to [read_len+1, H−1]. Reads
 are 2 × `read_len` 150. R1 is the forward or reverse end at random. Substitution error rises
-linearly from `err_start` 0.001 to `err_end` 0.01 along the read, times a per-read lognormal(0,
+linearly from `err_start` 0.001 to `err_end` 0.015 along the read, times a per-read lognormal(0,
 0.35) factor, and erroneous bases get low Phred qualities. Read names are random 64-bit hex
 strings, and the pairs from all windows are shuffled together, so names and order reveal nothing.
 
 ### 1.4 Alignment (`sv/genome/align.py`)
 
-minimap2 **2.28-r1209** (pinned; `tasks.source.verify_minimap2` refuses any other build) runs as
+minimap2 **2.28-r1209** (pinned; `niome/resources.py::verify_minimap2` refuses any other build) runs as
 `-ax sr --secondary=no` with read group `SM:SAMPLE PL:ILLUMINA`, against the padded evaluation
 windows only. Records are lifted back to GRCh38 coordinates, including mate positions and `SA` tags.
 This is the protocol mode: every validator aligns identically. Reads cannot mismap to paralogs
@@ -102,10 +103,27 @@ mode was removed because validators with and without the index produced differen
 
 The BAM always carries the full GRCh38 header and is sorted and indexed with pysam. Every input that
 changes a task or its labels is pinned by sha256 (`config.RESOURCE_SHA256`: reference, `.fai`,
-`.gzi`, GIAB difficult BED, Mendelian gene BED, ClinVar SV table), and validators verify them at
-start-up.
+`.gzi`, GIAB difficult BED, Mendelian gene BED, ClinVar SV table), and the owner's validator verifies
+them before every build (`tasks/source.verify_resources`).
 
-### 1.5 Memory
+### 1.5 Candidates (`sv/genome/decoys.py`)
+
+Since protocol v4 the task writes its own candidate set, `private/candidates.vcf.gz`, and validators run
+`make_examples` only on it (call mode `anchored`, `--variant_caller vcf_candidate_importer`). Read-based
+discovery (`sv/genome/discover.py`) left 15–30% of planted SVs without a candidate, so no weights could
+score them. The candidates are:
+
+| kind | count | what |
+|---|---|---|
+| truth | every planted SV | the exact allele (inversions written explicitly) |
+| near-miss | `decoy_near_ratio` (3) per SV | the same type, `decoy_shift` 1–40 bp away, with a size outside `pctsize` (factor 0.55–0.68 or 1.47–1.8) |
+| phantom | `decoy_phantom_ratio` (3) per SV | planter draws from the same generators that are never applied to the reads, ≥ `decoy_gap` 1 kb from any real SV |
+
+Candidates carry nothing that says which kind they are, so the reads are the only evidence. The ceiling
+is 1.0: a model scores by genotyping the real SVs and calling the decoys 0/0. Decoys use their own RNG
+stream (`rng(seed, "decoy", window)`), so a seed's reads and truth do not depend on them.
+
+### 1.6 Memory
 
 Building a 6-window task peaks at about 300 MB RSS. DeepVariant `make_examples` stays under 500 MB,
 and `call_variants` at batch 32 stays under 1 GB. The default batch of 1,024 is OOM-killed in a
@@ -124,14 +142,15 @@ compared through `gt_count`, the number of ALT alleles. DUP is matched as INS.
 
 This is a dependency-free re-implementation of `truvari bench --pctseq 0 --pick single --dup-to-ins`
 (truvari 5.x semantics). It is checked against real truvari on Delly 1.3.3 vs HG002 Q100 chr20:
-TP 67, FP 28, FN 736, GT concordance 0.9254 (`tests/test_scoring.py::test_matches_truvari_delly_chr20`).
+TP 67, FP 28, FN 736, GT concordance 0.9254 (with truvari's own `pctsize` 0.7; the cross-check test is not
+shipped in `tests/`).
 
 | step | rule (`MatchParams` defaults, params `match`) |
 |---|---|
 | truth filter | size ≥ `sizemin` 50, ≤ 100 kb, type ∈ {DEL, INS, DUP, INV} |
 | call filter | size ≥ `sizefilt` 30, ≤ 100 kb, FILTER `PASS`/`.` when `pass_only` |
 | include | the entry lies within one `confident.bed` interval (truvari `coords_within`; INS end exclusive) |
-| candidate pair | same type unless `typeignore`; ranges overlap after widening the truth by `refdist` 500; size similarity min/max ≥ `pctsize` 0.7; reciprocal overlap ≥ `pctovl` 0 |
+| candidate pair | same type unless `typeignore`; ranges overlap after widening the truth by `refdist` 500; size similarity min/max ≥ `pctsize` 0.9 (v4; was 0.7); reciprocal overlap ≥ `pctovl` 0 |
 | pair score | (sizesim + reciprocal overlap) / 3 × 100, with INS spans inflated by ±size/2 for the overlap |
 | assignment | greedy one-to-one by (score desc, \|Δstart\|, \|Δend\|) inside truvari-style chunks (1 kb gap) |
 | FP rule | an unmatched call < `sizemin` is neither a TP nor an FP |
@@ -165,8 +184,8 @@ composite  = 0.55·macro + 0.30·E(rare) + 0.15·E(difficult)
 Protocol v4 scores **errors, genotype-strict** (v3 and earlier: 0.40 macro-F1 + 0.30 F1(rare) +
 0.15 F1(difficult) + 0.15 genotype-F1). Every miss, false call or wrong genotype costs 1/truth of a
 component, so a model that accepts many decoys scores 0 however many real SVs it finds. On the v4
-benchmark tasks a model fine-tuned briefly or on other data plateaus far below one that saw the task
-(§4.0): the score is easy to reach by memorising a task and hard to raise on unseen ones.
+benchmark tasks a model fine-tuned briefly or on other data plateaus far below one that saw the task:
+the score is easy to reach by memorising a task and hard to raise on unseen ones.
 
 Component keys in reports: `macro`, `rare`, `difficult`, `all` (E on all SVs), plus `f1` and
 `gt_concordance` (informational, not weighted). The composite lies in [0, 1] and is published as a

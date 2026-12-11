@@ -2,7 +2,7 @@
 
 | doc | read it for |
 |---|---|
-| [benchmark.md](benchmark.md) | how hidden tasks are generated (windows, SV planting, reads, pinned alignment); matching, strata, the composite and the bootstrap; `scripts/benchmark.py`; **measured fine-tune vs stock DeepVariant** and the headroom ceiling |
+| [benchmark.md](benchmark.md) | how both task components build and score tasks (`sv`: windows, SV planting, reads, decoy candidates, truvari-equivalent matching; `rd`: patients, stress windows, planting into real reads, QC, per-patient scoring); the bootstrap; `scripts/benchmark.py` |
 | [model.md](model.md) | the `.dvw` format, the pinned DeepVariant base, the model hash, validation rules, copy control |
 | [training.md](training.md) | `scripts/finetune_dv.py`: training examples, the frozen-backbone fine-tune, where the headroom is |
 | [validation.md](validation.md) | commitment → envelope → intake statuses → DeepVariant evaluation; epochs, task source, decision, weights; every `EpochSpec`, `DVSpec`, parameter |
@@ -10,20 +10,21 @@
 | [validator.md](validator.md) | running a validator: requirements, flags, directories, key publishing, dev mode |
 | [scoring.md](scoring.md) | a short reference for the scorer |
 | [tools.md](tools.md) | **every CLI, script and in-image helper with all flags; minimap2 2.28 install and pin; DeepVariant rootfs; environment variables** |
-| [design.md](design.md) | design rationale, the v3 audit fixes, trust model, known limitations |
+| [design.md](design.md) | design rationale, trust model, known limitations |
+| [glossary.md](glossary.md) | every term, abbreviation and status code, grouped by area |
 
 ## Pipeline at a glance
 
 ```mermaid
 flowchart LR
-  C[channel 0: <COMMIT_PREFIX> commitment] --> E[envelope fetch + decrypt] --> V[.dvw validation + copy checks]
-  S[seed block hash] --> T[task: windows + planted SVs + 30x reads + minimap2 2.28]
-  T --> ME[make_examples once, SV-sized filter]
+  C[channel 0: svs6 commitment + fee payment] --> E[envelope fetch + decrypt] --> V[.dvw validation + copy checks]
+  S[seed block hash] --> T[task component build: rd patients or sv windows]
+  T --> ME[make_examples once per sample, in the task's call mode]
   V --> CV[call_variants per model: base, king, challengers]
-  ME --> CV --> PP[postprocess -> VCF]
-  PP --> SC[truvari-equivalent match -> strata counts -> composite]
-  SC --> K{king of the hill: margin + paired bootstrap}
-  K --> W[weights by hotkey: king takes all by default]
+  ME --> CV --> PP[VCF per sample]
+  PP --> SC[component evaluate -> counts per unit -> composite]
+  SC --> K{king of the hill: margin + paired bootstrap over units}
+  K --> W[owner sets weights by hotkey; followers copy them]
   K --> PUB[public: submissions list, leaderboard, king .npz only]
 ```
 

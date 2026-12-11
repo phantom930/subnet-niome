@@ -28,7 +28,7 @@ Start at [docs/README.md](docs/README.md): [benchmark](docs/benchmark.md) (task 
 results), [model](docs/model.md) (bundle format, layers, features, postprocess), [training](docs/training.md),
 [validation](docs/validation.md) (intake, both tracks, weights, parameters), plus [miner](docs/miner.md),
 [validator](docs/validator.md), [scoring](docs/scoring.md), [tools](docs/tools.md) (every command and flag,
-minimap2/DeepVariant setup, env vars) and [design](docs/design.md).
+minimap2/DeepVariant setup, env vars), [design](docs/design.md) and [glossary](docs/glossary.md).
 
 ## Layout
 
@@ -55,10 +55,11 @@ scripts/
   finetune_dv.py      reference miner: training examples -> frozen-backbone fine-tune -> model.dvw
   benchmark.py        held-out benchmark of .dvw models vs stock DeepVariant, per-stratum, paired bootstrap
   run_local_epoch.py  two epochs on a MockChain with real DeepVariant and adversarial miners
-  deepvariant/        pull_image.py (unpacked DeepVariant 1.10.0 rootfs, no Docker), run_bench.sh
+  deepvariant/        pull_image.py (unpacked DeepVariant 1.10.0 rootfs, no Docker), run_bench.sh,
+                      gpu_rootfs_prep.sh + noprocname.c (miner-only GPU fine-tuning rootfs)
   build_resources.py  resources/ (Mendelian genes, ClinVar SVs) + reference cache
 docs/                 README.md (index), benchmark.md, model.md, training.md, validation.md,
-                      design.md, miner.md, validator.md, scoring.md, tools.md
+                      design.md, miner.md, validator.md, scoring.md, tools.md, glossary.md
 tests/                pytest suite (commitments, follower weights, rd design/planting/scoring; no DeepVariant needed)
 ```
 

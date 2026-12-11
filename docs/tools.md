@@ -183,7 +183,7 @@ Reference miner ([training.md](training.md)). Phases run in order:
 | flag | meaning |
 |---|---|
 | `--tasks` | glob of training task dirs under `work/train/` (default `t*`), or several comma-separated globs (their union, e.g. `t?,t??,t???`) |
-| `--dv-root` | rootfs (default `$NIOME_DV_ROOT` or `/agent/dv-root`) |
+| `--dv-root` | rootfs (default `$NIOME_DV_ROOT` or `/opt/dv-root`) |
 | `--backend` | `chroot` or `docker` |
 | `--steps`, `--lr`, `--batch` | SGD steps, learning rate, batch size |
 | `--train-from` | first trainable InceptionV3 block (e.g. `mixed9`); earlier layers stay frozen |
@@ -426,7 +426,8 @@ Delly, truvari and other SV callers/matchers are not dependencies: matching is r
 | `NIOME_RESOURCES` | `<repo>/resources` | resources dir (cache in `<resources>/cache`) |
 | `NIOME_REF` | `resources/cache/GRCh38.fa.gz` | `run_bench.sh` reference |
 | `NIOME_KEY_SOURCES` | unset | comma-separated validator key URLs for `niome-miner seal` (overridden by `--key-source`) |
-| `NIOME_SLOW` | unset | `=1` enables the real-DeepVariant test in `pytest` |
+| `NIOME_TASK_SALT` | empty | `seeding.task_seed`: extra salt mixed into every epoch's task seed. **Changes the task**: a task built with a salt cannot be rebuilt from the published seed without it |
+| `NIOME_SCHEDULE_SOURCE` | unset | `niome-miner seal/pay/submit/status`: URL of a validator's `schedule.json` (overridden by `--schedule-source`) |
 | `NIOME_RD_WORKERS` | 4 | `rd` build: patients rendered in parallel (does not change the task) |
 | `NIOME_RD_THREADS` | set per worker | `rd` build: minimap2 / sort threads per patient (does not change the task) |
 | `NIOME_RD_MM2_SLOTS` | from free memory | `rd` build: minimap2 processes at once on the host (each holds the 8.7 GB index, ~11 GB RSS; shared across builds through lock files in `resources/rd/.locks`) |

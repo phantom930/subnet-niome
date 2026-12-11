@@ -12,15 +12,15 @@ A dependency-free re-implementation of `truvari bench` with `--pctseq 0 --pick s
 | truth size filter | ≥ `sizemin` 50 bp, ≤ 100 kb |
 | call size filter | ≥ `sizefilt` 30 bp; unmatched calls < 50 bp are not FPs |
 | include | the entry lies within one confident interval (truvari `coords_within`, INS end exclusive) |
-| candidate pair | same type (DUP = INS), within `refdist` 500 bp, size similarity ≥ 0.7, reciprocal overlap ≥ `pctovl` 0 |
+| candidate pair | same type (DUP = INS), within `refdist` 500 bp, size similarity ≥ `pctsize` 0.9 (v4; was 0.7), reciprocal overlap ≥ `pctovl` 0 |
 | pair score | (sizesim + reciprocal overlap with INS inflated by ±size/2) / 3 · 100 |
 | assignment | greedy one-to-one by (score desc, \|Δstart\|, \|Δend\|) within truvari-style chunks |
 | genotype | correct iff the count of ALT alleles is equal (0/1 vs 1/1) |
 | FILTER | only `PASS` / `.` calls are scored |
 
-Cross-check: on Delly 1.3.3 calls vs HG002 Q100 V1.1 chr20, the matcher reproduces
-truvari 5.5 exactly: TP 67, FP 28, FN 736, GT concordance 0.9254. This is
-`tests/test_scoring.py::test_matches_truvari_delly_chr20`.
+Cross-check: on Delly 1.3.3 calls vs HG002 Q100 V1.1 chr20, with truvari's own `pctsize` 0.7, the matcher
+reproduces truvari 5.5 exactly: TP 67, FP 28, FN 736, GT concordance 0.9254. That cross-check test is not
+shipped in `tests/`.
 
 ## Strata
 
@@ -55,7 +55,9 @@ AND  the 2.5% quantile of the paired window-bootstrap difference > 0
 The bootstrap RNG is seeded from the task seed, so every validator gets the same decision.
 
 ## Inference determinism
-Candidates are generated once per task (`genome/discover.py`, imported into `make_examples`) and shared by every model. Each
+Candidates are written by the task builder (`private/candidates.vcf.gz`: every planted SV plus hard decoys,
+`niome/components/sv/genome/decoys.py`; [benchmark.md](benchmark.md) §1.5), imported into `make_examples` once
+per sample, and shared by every model. Each
 model runs `call_variants` from the same pinned image with `TF_ENABLE_ONEDNN_OPTS=0`, fixed thread
 counts and batch 32, so validators on the same CPU class produce identical VCFs. Validators on
 different CPU classes can differ in the last bits of a genotype likelihood. The bootstrap margin

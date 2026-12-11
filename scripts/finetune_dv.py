@@ -11,8 +11,8 @@ with /opt/dv-root-gpu prepared by scripts/deepvariant/gpu_rootfs_prep.sh.
 
 Training tasks come from `niome-task --component sv --seed train-<i>` (any seed: they are not evaluation seeds).
 This reference miner trains on the ``sv`` component's anchored candidates only.
-Examples come from the same candidates validators use (protocol v4: genome/discover.py SV discovery
-imported into make_examples); each candidate is labeled with the genotype of the truth SV the scorer
+Examples come from the same candidates validators use (protocol v4: the task's private/candidates.vcf.gz,
+every planted SV plus hard decoys from components/sv/genome/decoys.py, imported into make_examples); each candidate is labeled with the genotype of the truth SV the scorer
 would match it to, or 0/0. Only SV-sized candidates (>= 30 bp) are used, the same filter validators apply.
 """
 import argparse

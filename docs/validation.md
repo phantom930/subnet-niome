@@ -234,9 +234,9 @@ to a new hotkey earns nothing.
 
 | `FeeSpec` field | default | meaning |
 |---|---|---|
-| `address` | `""` | fee wallet ss58; empty disables the fee |
+| `address` | `5HEpXh…NCv4sn` | fee wallet ss58; empty disables the fee |
 | `amount_rao` | 200,000,000 | fee per evaluated entry (0.2 TAO) |
-| `from_epoch` | 0 | first epoch the fee is enforced |
+| `from_epoch` | 1 | first epoch the fee is enforced |
 
 | `DVSpec` field | default | meaning |
 |---|---|---|
